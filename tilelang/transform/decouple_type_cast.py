@@ -40,7 +40,7 @@ After:
 
 from __future__ import annotations
 
-from tvm import ir as tvm_ir
+from tvm import arith, ir as tvm_ir
 from tvm import tir
 from tvm.ir import Op
 from tvm.tir import (
@@ -67,6 +67,8 @@ from tvm.tir.transform import prim_func_pass
 
 # Cache the Op for if_then_else to avoid repeated lookups
 _IF_THEN_ELSE_OP = Op.get("tir.if_then_else")
+_TL_PTX_CP_ASYNC_OP = Op.get("tl.ptx_cp_async")
+_TIR_PTX_CP_ASYNC_OP = Op.get("tir.ptx_cp_async")
 
 from tilelang.utils.language import is_fragment, is_global, is_local, is_local_var, is_shared
 
@@ -119,6 +121,11 @@ def _has_cast(stmt: Stmt) -> bool:
     finder = _CastFinder()
     finder.visit_stmt(stmt)
     return finder.found
+
+
+def is_cp_async_call(op: Call) -> bool:
+    """Return true for cp.async calls whose pointer args must stay opaque."""
+    return op.op.same_as(_TL_PTX_CP_ASYNC_OP) or op.op.same_as(_TIR_PTX_CP_ASYNC_OP)
 
 
 def _contains_seq_stmt(stmt: Stmt) -> bool:
@@ -192,6 +199,8 @@ class MemoryAccessCollector(PyStmtExprVisitor):
         # Skip indices traversal
 
     def visit_call_(self, op: Call) -> None:
+        if is_cp_async_call(op):
+            return
         if op.op.same_as(_IF_THEN_ELSE_OP):
             # Skip condition (args[0]), only visit true/false values
             self.visit_expr(op.args[1])
@@ -538,6 +547,14 @@ class AccessReplacer(tir.PyStmtExprMutator):
             return BufferLoad(cast_buf, [self.loop_var])
         return op
 
+    def visit_call_(self, op: Call) -> tir.PrimExpr:
+        if is_cp_async_call(op):
+            return op
+        new_args = [self.visit_expr(arg) for arg in op.args]
+        if all(new_arg.same_as(old_arg) for new_arg, old_arg in zip(new_args, op.args)):
+            return op
+        return Call(op.dtype, op.op, new_args, op.annotations, op.span)
+
 
 def DecoupleTypeCast():
     """Create a TVM pass that decouples type cast vectorization constraints.
@@ -559,5 +576,97 @@ def DecoupleTypeCast():
         mutator = DecoupleTypeCastMutator()
         new_body = mutator.visit_stmt(func.body)
         return func.with_body(new_body)
+
+    return prim_func_pass(pass_fn, opt_level=0)
+
+
+def SplitIndependentMemoryStores():
+    """Let independent pointwise outputs select their own vector layouts.
+
+    A sequence currently shares the narrowest arithmetic vector constraint.
+    Fission before layout inference lets DecoupleTypeCast stage each output's
+    wide memory operations separately. Only perfect parallel nests with pure
+    memory stores, no read-after-write dependence, and disjoint destinations
+    qualify. Register/fragment operations retain their joint layout.
+    """
+
+    def split_stores(op):
+        loops = []
+        body = op
+        while isinstance(body, For) and body.kind == ForKind.PARALLEL:
+            loops.append(body)
+            body = body.body
+        if not isinstance(body, SeqStmt) or not all(
+            isinstance(stmt, BufferStore) and is_global_or_shared_buffer(stmt.buffer) for stmt in body.seq
+        ):
+            return None
+        stores = list(body.seq)
+        if not _has_cast(body) or any(loop.annotations for loop in loops):
+            return None
+        analyzer = arith.Analyzer()
+        if any(loop.step is not None and not analyzer.can_prove_equal(loop.step, 1) for loop in loops):
+            return None
+        for store in stores:
+            expected = tir.const(1, "int32")
+            if store.buffer.strides:
+                for shape, stride in reversed(list(zip(store.buffer.shape, store.buffer.strides))):
+                    if not analyzer.can_prove_equal(stride, expected):
+                        return None
+                    expected = expected * shape
+        reads = set()
+        pure = True
+
+        def collect(node):
+            nonlocal pure
+            if isinstance(node, BufferLoad):
+                reads.add(node.buffer.data)
+                if not is_global_or_shared_buffer(node.buffer):
+                    pure = False
+            elif isinstance(node, Call):
+                # Calls with opaque/read/write effects cannot be reordered.
+                if not isinstance(node.op, Op) or node.op.get_attr("TCallEffectKind") != tir.CallEffectKind.Pure:
+                    pure = False
+
+        post_order_visit(body, collect)
+        if not pure or any(store.buffer.data in reads for store in stores):
+            return None
+        domains = {loop.loop_var: arith.IntervalSet(loop.min, loop.min + loop.extent - 1) for loop in loops}
+        for index, left in enumerate(stores):
+            for right in stores[index + 1 :]:
+                if not left.buffer.data.same_as(right.buffer.data):
+                    continue
+                if not left.buffer.same_as(right.buffer):
+                    return None
+                disjoint = False
+                for a, b in zip(left.indices, right.indices):
+                    ra, rb = analyzer.int_set(a, domains), analyzer.int_set(b, domains)
+                    if analyzer.can_prove(ra.max_value < rb.min_value) or analyzer.can_prove(rb.max_value < ra.min_value):
+                        disjoint = True
+                        break
+                if not disjoint:
+                    return None
+        result = []
+        for store in stores:
+            remap = {loop.loop_var: Var(loop.loop_var.name, loop.loop_var.dtype) for loop in loops}
+            stmt = substitute(store, remap)
+            for loop in reversed(loops):
+                stmt = For(
+                    remap[loop.loop_var],
+                    substitute(loop.min, remap),
+                    substitute(loop.extent, remap),
+                    loop.kind,
+                    stmt,
+                    loop.thread_binding,
+                    loop.annotations,
+                    loop.step,
+                )
+            result.append(stmt)
+        return SeqStmt(result)
+
+    def pass_fn(func, mod, ctx):
+        if not func.attrs or not func.attrs.get("tir.noalias", False):
+            return func
+        body = tir.stmt_functor.ir_transform(func.body, split_stores, None, ["tir.For"])
+        return func.with_body(body)
 
     return prim_func_pass(pass_fn, opt_level=0)

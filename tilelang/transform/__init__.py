@@ -8,7 +8,7 @@ from tilelang import tvm as tvm  # noqa: F401
 from tvm.ir.transform import PassContext  # noqa: F401
 from .add_bufstore_wrapper import AddWrapperForSingleBufStore  # noqa: F401
 from .hoist_broadcast_values import HoistBroadcastValues  # noqa: F401
-from .decouple_type_cast import DecoupleTypeCast  # noqa: F401
+from .decouple_type_cast import DecoupleTypeCast, SplitIndependentMemoryStores  # noqa: F401
 
 
 def get_pass_context():
@@ -52,6 +52,11 @@ def InstructionAnnotation():
         The result pass
     """
     return _ffi_api.InstructionAnnotation()  # type: ignore
+
+
+def MaterializeLogicalGemm():
+    """Resolve logical GEMM plans and materialize physical buffers pre-layout."""
+    return _ffi_api.MaterializeLogicalGemm()  # type: ignore
 
 
 def LayoutInference():

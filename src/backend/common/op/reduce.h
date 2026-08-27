@@ -12,6 +12,7 @@
 #include "layout/utils.h"
 #include "op/builtin.h"
 #include "op/utils.h"
+#include "target/utils.h"
 #include "tir/transforms/ir_utils.h"
 #include "transform/loop_partition.h"
 
@@ -21,12 +22,14 @@
 #include <tvm/tir/op_attr_types.h>
 #include <tvm/tir/stmt_functor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace tvm {
@@ -67,6 +70,122 @@ inline Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
   return Fragment(reducer_shape, {}, thd, reducer_rep_extent, std::nullopt)
       ->CondenseReplicateVar()
       ->BindThreadRange(src_layout->ThreadRange());
+}
+
+inline std::vector<std::pair<int64_t, int64_t>>
+CollectThreadReductionSteps(const arith::IterSumExpr &thread_map,
+                            const Var &reduce_var, bool coalesce) {
+  // Each pair describes (thread stride, number of participants). A fragment
+  // can express adjacent thread coordinates as separate IterSplits, e.g.
+  // (32, 4) and (4, 8). They form one (4, 32) AllReduce. Combining them lets
+  // the CUDA template reduce inside each warp before exchanging partials.
+  std::vector<std::pair<int64_t, int64_t>> steps;
+  for (const auto &split : thread_map->args) {
+    auto source = split->source->source.as<Var>();
+    if (!source || !source.value().same_as(reduce_var)) {
+      continue;
+    }
+    const int64_t *scale = as_const_int(split->scale);
+    const int64_t *extent = as_const_int(split->extent);
+    ICHECK(scale != nullptr && extent != nullptr);
+    if (*extent > 1) {
+      steps.emplace_back(*scale, *extent);
+    }
+  }
+  if (!coalesce || steps.size() < 2) {
+    return steps;
+  }
+  std::sort(steps.begin(), steps.end(),
+            [](const auto &a, const auto &b) { return a.first > b.first; });
+  std::vector<std::pair<int64_t, int64_t>> merged;
+  for (const auto &step : steps) {
+    if (!merged.empty() && merged.back().first == step.first * step.second) {
+      merged.back().first = step.first;
+      merged.back().second *= step.second;
+    } else {
+      merged.push_back(step);
+    }
+  }
+  return merged;
+}
+
+/*!
+ * \brief Resolve the participating thread range of a scalar AllReduce.
+ *
+ * The result is derived from the reduce layout's forward thread map, which is
+ * also the source of the guard later emitted by PartitionLoop. Const-int bounds
+ * provide the minimum and maximum participating thread IDs.
+ */
+inline Range ResolveAllReduceThreadRange(const Fragment &red_layout,
+                                         const Range &thread_bounds,
+                                         const Target &target) {
+  const int64_t *block_min = as_const_int(thread_bounds->min);
+  const int64_t *block_extent = as_const_int(thread_bounds->extent);
+  const int64_t *replicate = as_const_int(red_layout->ReplicateExtent());
+  if (block_min == nullptr || block_extent == nullptr || replicate == nullptr) {
+    LOG(FATAL) << "tl.reduce: cannot resolve the scalar AllReduce barrier: "
+                  "the CTA thread bounds or reduce layout replicate extent "
+                  "are not compile-time constants.";
+  }
+  ICHECK_GT(*block_extent, 0)
+      << "tl.reduce: CTA thread extent must be positive";
+  ICHECK_GT(*replicate, 0)
+      << "tl.reduce: reduce layout replicate extent must be positive";
+
+  arith::Analyzer analyzer;
+  for (size_t i = 0; i < red_layout->InputShape().size(); ++i) {
+    Var placeholder = InputPlaceholder(i);
+    analyzer.Bind(placeholder,
+                  Range::FromMinExtent(make_zero(placeholder.dtype()),
+                                       red_layout->InputShape()[i]));
+  }
+  Var replicate_var = ReplicationPlaceholder();
+  analyzer.Bind(replicate_var,
+                Range::FromMinExtent(make_zero(replicate_var.dtype()),
+                                     red_layout->ReplicateExtent()));
+
+  // PartitionLoop feeds (threadIdx.x - ThreadRange.min) into the inverse
+  // layout. Convert the forward map back to the corresponding absolute CTA
+  // thread ID before computing its image.
+  PrimExpr thread_expr = red_layout->GetForwardThread();
+  if (red_layout->ThreadRange().defined()) {
+    thread_expr =
+        analyzer.Simplify(thread_expr + red_layout->ThreadRange()->min);
+  }
+  const arith::ConstIntBound bound = analyzer.const_int_bound(thread_expr);
+  if (bound->min_value == arith::ConstIntBoundNode::kNegInf ||
+      bound->max_value == arith::ConstIntBoundNode::kPosInf) {
+    LOG(FATAL) << "tl.reduce: cannot determine the scalar AllReduce "
+                  "participating thread range.";
+  }
+
+  const int64_t base = bound->min_value;
+  const int64_t end = bound->max_value;
+  // TODO: Consider restoring CountSatisfyingValues when the Z3 prover is
+  // stable enough to reliably compute the exact participating thread image.
+  const int64_t count = end - base + 1;
+  ICHECK_GE(base, *block_min)
+      << "tl.reduce: scalar AllReduce participating thread range starts "
+         "before the CTA thread bounds";
+  ICHECK_LT(end, *block_min + *block_extent)
+      << "tl.reduce: scalar AllReduce participating thread range ends after "
+         "the CTA thread bounds";
+
+  int64_t warp_size = 32;
+  if (auto warp_size_attr = target->GetAttr<Integer>("thread_warp_size")) {
+    warp_size = warp_size_attr.value()->value;
+  }
+  ICHECK_EQ(base % warp_size, 0)
+      << "tl.reduce: partial scalar AllReduce requires a warp-aligned "
+         "participating thread range, got base "
+      << base;
+  ICHECK_EQ(count % warp_size, 0)
+      << "tl.reduce: partial scalar AllReduce requires a warp-aligned thread "
+         "range, got "
+      << count << " threads";
+
+  return Range::FromMinExtent(make_const(thread_expr.dtype(), base),
+                              make_const(thread_bounds->extent.dtype(), count));
 }
 
 inline int64_t SignedMin(int bits) {
@@ -486,6 +605,8 @@ template <typename Impl> struct ReduceLowerer {
           src_vars.Map([](const auto &iv) { return PrimExpr(iv->var); }), {});
       auto iter_sum =
           arith::NormalizeToIterSum(src_thread, ToVMap(src_vars), analyzer);
+      const auto thread_reduce_steps = reduce::CollectThreadReductionSteps(
+          iter_sum, src_vars[op.dim]->var, TargetHasSMVersionGE(T.target, 80));
 
       const int batch = op.batch;
       if (batch > 1) {
@@ -538,23 +659,30 @@ template <typename Impl> struct ReduceLowerer {
         Array<Stmt> phases;
         phases.push_back(pre_body);
 
-        for (const auto &iter_split : iter_sum->args) {
-          auto mark = iter_split->source->source.template as<Var>();
-          if (!mark) {
-            continue;
-          }
-          if (!mark.value().same_as(src_vars[op.dim]->var)) {
-            continue;
-          }
-          auto scale = as_const_int(iter_split->scale);
-          auto extent = as_const_int(iter_split->extent);
-          ICHECK(scale != nullptr && extent != nullptr);
-          if (*extent == 1) {
-            continue;
+        for (const auto &[scale, extent] : thread_reduce_steps) {
+          int reducing_threads = extent * scale;
+          auto thread_offset = T.thread_bounds->min;
+          PrimExpr all_threads = T.thread_bounds->extent;
+          if (reducing_threads > 32 && TargetHasSMVersionGE(T.target, 80)) {
+            Range thread_range = reduce::ResolveAllReduceThreadRange(
+                red_layout, T.thread_bounds, T.target);
+            thread_offset = thread_range->min;
+            all_threads = thread_range->extent;
           }
 
-          int reducing_threads = (*extent) * (*scale);
-          auto thread_offset = T.thread_bounds->min;
+          // Batched calls are outside PartitionLoop; preserve the same
+          // participating range for their workspace accesses and barriers.
+          auto guarded_allreduce = [&](const Array<PrimExpr> &args) -> Stmt {
+            Stmt call = Evaluate(
+                Call(DataType::Handle(), builtin::call_extern(), args));
+            PrimExpr in_range = (T.thread_var >= thread_offset) &&
+                                (T.thread_var < thread_offset + all_threads);
+            in_range = analyzer->Simplify(in_range);
+            return analyzer->CanProve(in_range) ? call
+                                                : IfThenElse(in_range, call);
+          };
+          const int workspace_stride =
+              static_cast<int>(*as_const_int(T.thread_bounds->extent));
 
           int vsize =
               Impl::GetPreferedVectorizedSize(clear_buffer->dtype, T.target);
@@ -566,8 +694,8 @@ template <typename Impl> struct ReduceLowerer {
               reduce::MakeCodegenReducer(op, can_batch_pack ? vsize : 1)
                   .value();
           std::string allreduce = Impl::MakeBatchAllReduce(
-              reducer, reducing_threads, *scale, thread_offset,
-              T.thread_bounds->extent, eff_batch, reducing_threads, T.target);
+              reducer, reducing_threads, scale, thread_offset, all_threads,
+              eff_batch, workspace_stride, T.target);
 
           DataType ws_dtype = can_batch_pack
                                   ? clear_buffer->dtype.with_lanes(vsize)
@@ -575,7 +703,7 @@ template <typename Impl> struct ReduceLowerer {
           PrimExpr workspace;
           bool need_workspace = reducing_threads > 32;
           if (need_workspace) {
-            int ws_size = reducing_threads * eff_batch;
+            int ws_size = workspace_stride * eff_batch;
             workspace = T.AddWorkspace(ws_size, ws_dtype);
           }
 
@@ -638,8 +766,7 @@ template <typename Impl> struct ReduceLowerer {
               if (need_workspace) {
                 args.push_back(workspace);
               }
-              phases.push_back(Evaluate(
-                  Call(DataType::Handle(), builtin::call_extern(), args)));
+              phases.push_back(guarded_allreduce(args));
 
               Var unpack_j("unpack_j");
               PrimExpr ubase = Integer(flat_offset);
@@ -683,8 +810,7 @@ template <typename Impl> struct ReduceLowerer {
               if (need_workspace) {
                 args.push_back(workspace);
               }
-              phases.push_back(Evaluate(
-                  Call(DataType::Handle(), builtin::call_extern(), args)));
+              phases.push_back(guarded_allreduce(args));
             }
           }
         }
@@ -737,37 +863,31 @@ template <typename Impl> struct ReduceLowerer {
         return body;
       }
 
-      for (const auto &iter_split : iter_sum->args) {
-        auto mark = iter_split->source->source.template as<Var>();
-        if (!mark) {
-          continue;
+      for (const auto &[scale, extent] : thread_reduce_steps) {
+        int reducing_threads = extent * scale;
+        auto thread_offset = T.thread_bounds->min;
+        PrimExpr all_threads = T.thread_bounds->extent;
+        if (reducing_threads > 32 && TargetHasSMVersionGE(T.target, 80)) {
+          Range thread_range = reduce::ResolveAllReduceThreadRange(
+              red_layout, T.thread_bounds, T.target);
+          thread_offset = thread_range->min;
+          all_threads = thread_range->extent;
         }
-        if (mark.value().same_as(src_vars[op.dim]->var)) {
-          auto scale = as_const_int(iter_split->scale);
-          auto extent = as_const_int(iter_split->extent);
-          ICHECK(scale != nullptr && extent != nullptr);
-          if (*extent == 1) {
-            continue;
-          }
-
-          int reducing_threads = (*extent) * (*scale);
-          auto thread_offset = T.thread_bounds->min;
-          std::string allreduce = Impl::MakeScalarAllReduce(
-              reduce::MakeCodegenReducer(op).value(), reducing_threads, *scale,
-              thread_offset, T.thread_bounds->extent, T.target);
-          Array<PrimExpr> thread_reduce_args = {
-              StringImm(allreduce), BufferLoad(clear_buffer, red_indices)};
-          if (reducing_threads > 32) {
-            int workspace_size =
-                static_cast<int>(*as_const_int(T.thread_bounds->extent));
-            PrimExpr workspace =
-                T.AddWorkspace(workspace_size, clear_buffer->dtype);
-            thread_reduce_args.push_back(workspace);
-          }
-          auto call = Call(clear_buffer->dtype, builtin::call_extern(),
-                           thread_reduce_args);
-          stmts.push_back(BufferStore(clear_buffer, call, red_indices));
+        std::string allreduce = Impl::MakeScalarAllReduce(
+            reduce::MakeCodegenReducer(op).value(), reducing_threads, scale,
+            thread_offset, all_threads, T.target);
+        Array<PrimExpr> thread_reduce_args = {
+            StringImm(allreduce), BufferLoad(clear_buffer, red_indices)};
+        if (reducing_threads > 32) {
+          int workspace_size =
+              static_cast<int>(*as_const_int(T.thread_bounds->extent));
+          PrimExpr workspace =
+              T.AddWorkspace(workspace_size, clear_buffer->dtype);
+          thread_reduce_args.push_back(workspace);
         }
+        auto call = Call(clear_buffer->dtype, builtin::call_extern(),
+                         thread_reduce_args);
+        stmts.push_back(BufferStore(clear_buffer, call, red_indices));
       }
 
       PrimExpr predicate = Bool(true);

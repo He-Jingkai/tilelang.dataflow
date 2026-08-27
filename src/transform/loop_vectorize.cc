@@ -251,15 +251,15 @@ public:
         local_fragment_buffers.push_back(info);
       } else {
         // global, shared, shared.dyn
-        // If a *load*'s indices don't depend on loop var (e.g. b[0]), treat
-        // as local — it will become a scalar broadcast, not a vector memory
+        // If a load's indices don't depend on loop var (e.g. b[0]), it
+        // becomes a scalar broadcast, not a vector memory
         // access, and DecoupleTypeCast won't create a cast buffer for it.
         // Stores must stay in the memory bucket: a loop-invariant store is a
         // reduction-like pattern where ComputeBufferVectorSize has already
         // returned 1 to disable vectorization, and that constraint must not
         // be dropped (memory strategy ignores local_fragment_min).
         bool depends_on_loop_var = true;
-        if (!info.indices.empty() && inner_for_) {
+        if (!info.is_store && !info.indices.empty() && inner_for_) {
           Array<PrimExpr> strides = GetBufferStrides(info.buffer);
           PrimExpr elem_offset = 0;
           for (size_t i = 0; i < info.indices.size(); ++i) {
@@ -271,11 +271,9 @@ public:
         if (depends_on_loop_var) {
           memory_min = arith::ZeroAwareGCD(memory_min, info.vector_size);
           has_global_or_shared_buffer = true;
-        } else {
-          local_fragment_min =
-              arith::ZeroAwareGCD(local_fragment_min, info.vector_size);
-          local_fragment_buffers.push_back(info);
         }
+        // An invariant memory load is a scalar broadcast, including inside a
+        // SeqStmt. Its element size must not narrow unrelated vector accesses.
       }
     }
 
@@ -726,6 +724,13 @@ private:
   }
 
   PrimExpr VisitExpr_(const CastNode *node) final {
+    // Scalar casts broadcast into the vector; they do not construct a wide
+    // value of the source dtype (e.g. one FP32 scale for eight FP16 elements).
+    if (inner_for_ && !UsesVar(node->value, [&](const VarNode *var) {
+          return inner_for_->loop_var.same_as(ffi::GetRef<Var>(var));
+        })) {
+      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
+    }
     // Consider both source and target types to ensure all intermediate
     // vector types can be represented. For example, casting int32 to
     // float8_e4m3fn: target allows 128/8=16 lanes but int32 only supports
@@ -738,6 +743,16 @@ private:
       max_lanes = std::min(target_lanes, source_lanes);
     }
     int cast_vector_size = arith::ZeroAwareGCD(max_lanes, initial_vector_size_);
+    if (inner_for_) {
+      for (int lanes = loop_extent_vector_size_; lanes > cast_vector_size;
+           lanes /= 2) {
+        if (IsExprInvariantInVectorBoundary(node->value, inner_for_->loop_var,
+                                            lanes, analyzer_)) {
+          cast_vector_size = lanes;
+          break;
+        }
+      }
+    }
     // Record cast constraint (use empty buffer to indicate cast)
     // Mark is_cast=true so Plan() can distinguish cast from other call nodes
     buffer_vector_infos_.push_back(
@@ -797,6 +812,15 @@ private:
     }
     if (is_independent) {
       return buffer_vec_size; // only limited constraint from this buffer
+    }
+    // A field/subview can have a weaker base alignment than its allocation.
+    // Only vector memory accesses need this bound; scalar broadcasts do not.
+    if (!is_invariant && buffer->data_alignment > 0 &&
+        (IsGlobalBuffer(buffer) || IsSharedBuffer(buffer))) {
+      int aligned_lanes =
+          std::max(1, buffer->data_alignment * 8 /
+                          (buffer->dtype.bits() * buffer->dtype.lanes()));
+      buffer_vec_size = arith::ZeroAwareGCD(buffer_vec_size, aligned_lanes);
     }
     // 4. Try to find max vectorize size for this buffer
     while (buffer_vec_size > 1 &&
