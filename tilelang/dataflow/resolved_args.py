@@ -21,6 +21,7 @@ class ResolvedHandlerArgs:
     max_coords: int
     stride: int
     words: tuple[int, ...]
+    cta_indexed: bool = False
 
     @classmethod
     def build(cls, plan: PackedRuntimePlan, spec: DataflowWrapperSpec) -> ResolvedHandlerArgs | None:
@@ -36,7 +37,15 @@ class ResolvedHandlerArgs:
         if stride * len(plan.args) * 4 > 1024 * 1024:
             return None
         words = []
-        for arg in plan.args:
+        # A single ITER can index directly by CTA. Packed queues must
+        # follow each original instruction's argument offset.
+        cta_indexed = spec.softmax_reduce_scatter is not None and not spec.softmax_reduce_scatter.iter_pcs
+        records = (
+            tuple(plan.args[plan.instructions[i].arg_offset // plan.arg_record_size] for i in plan.queue_offsets)
+            if cta_indexed
+            else plan.args
+        )
+        for arg in records:
             inputs = plan.input_slots[arg.input_slot_offset : arg.input_slot_offset + arg.input_slot_count]
             coords = plan.task_coords[arg.task_coord_offset : arg.task_coord_offset + arg.task_coord_count]
             row = [0 if arg.output_slot == UINT32_SENTINEL else plan.slots[arg.output_slot].shared_offset]
@@ -44,10 +53,12 @@ class ResolvedHandlerArgs:
             row += list(coords) + [0] * (max_coords - len(coords))
             row += [arg.range_begin, arg.range_end, arg.task_id]
             words.extend(row + [0] * (stride - len(row)))
-        return cls(plan, max_inputs, max_coords, stride, tuple(words))
+        return cls(plan, max_inputs, max_coords, stride, tuple(words), cta_indexed)
 
     def declaration(self, spec: DataflowWrapperSpec) -> str:
         used = sum((max(4, len(data)) + 15) // 16 * 16 for _, _, data in spec.constant_plan_tables)
+        if spec.softmax_reduce_scatter:
+            used += spec.softmax_reduce_scatter.constant_bytes
         budget = min(spec.constant_plan_max_bytes, 60 * 1024)
         storage = "__constant__ " if used + len(self.words) * 4 <= budget else ""
         values = ",".join(f"{word}u" for word in self.words)
@@ -120,4 +131,6 @@ class ResolvedHandlerArgs:
         return args
 
     def binding(self, inst: str = "inst") -> str:
+        if self.cta_indexed:
+            return f"  const uint32_t *resolved = dataflow_resolved_args + tl::dataflow_cta_rank_in_grid() * {self.stride}u;"
         return f"  const uint32_t *resolved = dataflow_resolved_args + ({inst}.arg_offset / {self.plan.arg_record_size}u) * {self.stride}u;"

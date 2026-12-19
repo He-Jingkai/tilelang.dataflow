@@ -12,6 +12,62 @@ GPUs.
 
 Refer to [`examples/dataflow/mla/mla_decode_non_paged.py`](./examples/dataflow/mla/mla_decode_non_paged.py) and [`examples/dataflow/fusedmoe/example_fusedmoe_dataflow.py`](./examples/dataflow/fusedmoe/example_fusedmoe_dataflow.py) for usage examples.
 
+## 0. Results
+
+Both benchmarks ran on an NVIDIA H100 80 GB HBM3. **Speedup** is the baseline
+p50 latency divided by the `tilelang.dataflow` p50 latency. Values above **1×**
+favor `tilelang.dataflow`. Each case has equal weight in the geometric mean.
+
+### MLA vs FlashMLA
+
+`tilelang.dataflow` had lower latency than FlashMLA on **all 16 traces**.
+
+| Trace | Trace family | Batch | tilelang.dataflow p50 (µs) | FlashMLA p50 (µs) | Speedup |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Dolphin-R1 | 16 | 34.368 | 48.832 | 1.421× |
+| 1 | Dolphin-R1 | 32 | 56.496 | 68.256 | 1.208× |
+| 2 | Dolphin-R1 | 64 | 97.984 | 109.072 | 1.113× |
+| 3 | Dolphin-R1 | 128 | 178.512 | 194.096 | 1.087× |
+| 4 | ShareGPT90K | 16 | 78.784 | 91.616 | 1.163× |
+| 5 | ShareGPT90K | 32 | 37.696 | 51.456 | 1.365× |
+| 6 | ShareGPT90K | 64 | 47.552 | 57.792 | 1.215× |
+| 7 | ShareGPT90K | 128 | 81.952 | 95.952 | 1.171× |
+| 8 | OpenR1-Math-220k | 16 | 62.000 | 76.224 | 1.229× |
+| 9 | OpenR1-Math-220k | 32 | 114.192 | 124.288 | 1.088× |
+| 10 | OpenR1-Math-220k | 64 | 294.240 | 300.640 | 1.022× |
+| 11 | OpenR1-Math-220k | 128 | 558.384 | 578.240 | 1.036× |
+| 12 | OpenThoughts-114k-Code | 16 | 51.328 | 63.632 | 1.240× |
+| 13 | OpenThoughts-114k-Code | 32 | 93.600 | 104.304 | 1.114× |
+| 14 | OpenThoughts-114k-Code | 64 | 211.968 | 219.920 | 1.038× |
+| 15 | OpenThoughts-114k-Code | 128 | 397.392 | 413.104 | 1.040× |
+
+A CTA can now send its partial result as soon as it finishes computing,
+provided the receiver has a separate shared-memory buffer. Each receiver
+waits only for its own request's data.
+
+Both implementations used the same FP16 inputs and 32 query heads. One pair of
+CUDA events timed each call, covering the fused Dataflow kernel or the full
+FlashMLA split-KV and combine sequence. The benchmark read a 256 MiB buffer to evict L2 before each start event.
+
+### Fused MoE vs MegaMoE
+
+| Model | Tokens | tilelang.dataflow p50 (µs) | MegaMoE p50 (µs) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek | 128 | 443.760 | 494.7935 | 1.115× |
+| DeepSeek | 256 | 479.168 | 512.5215 | 1.070× |
+| DeepSeek | 512 | 503.168 | 549.5450 | 1.092× |
+| DeepSeek | 1024 | 550.752 | 574.1525 | 1.042× |
+| Qwen | 128 | 74.960 | 86.5270 | 1.154× |
+| Qwen | 256 | 79.504 | 87.0385 | 1.095× |
+| Qwen | 512 | 77.312 | 94.3830 | 1.221× |
+| Qwen | 1024 | 82.752 | 109.4865 | 1.323× |
+
+Both implementations used 32 experts, `top_k=2`, and matching per-expert
+token counts from [`EXPERT_HEAT`](./examples/dataflow/fusedmoe/benchmark.py).
+DeepSeek used `d_hidden=7168` and `d_expert=2048`. Qwen used `d_hidden=2048`
+and `d_expert=768`. Each case used five warmups and 30 measured samples in
+one round. MegaMoE ran at revision `23f46aa68c892a349bb7ce331a325e36acceb57e`.
+
 ## 1. Project Goals
 
 Modern inference operators receive work whose size and distribution depend on

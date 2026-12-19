@@ -107,6 +107,8 @@ class NonPagedTiledMLAOperators:
 
 def make_nonpaged_tiled_mla_operators(
     config: NonPagedTiledMLAConfig,
+    *,
+    defer_sum: bool = False,
 ) -> NonPagedTiledMLAOperators:
     require_supported_tiled_nonpaged_config(config)
     batch_extent = config.batch
@@ -127,6 +129,10 @@ def make_nonpaged_tiled_mla_operators(
     # The transposed layout and eight-way reductions are tuned together for
     # this tile. Preserve the original layout for other supported shapes.
     transposed = block_h == 32 and block_n == 64 and dim == 512 and pe_dim == 64 and iter_threads == 128
+    # All lanes use the same running maximum. Accumulate their contributions
+    # independently until the last tile, then exchange the denominator once.
+    defer_sum = defer_sum and transposed
+    sum_shape = (block_n, block_h) if defer_sum else (block_h,)
     score_rows, score_columns = (block_n, block_h) if transposed else (block_h, block_n)
     output_rows, output_columns = (dim, block_h) if transposed else (block_h, dim)
 
@@ -147,6 +153,8 @@ def make_nonpaged_tiled_mla_operators(
         "finalize_staged_transfer": config.finalize_staged_transfer,
         "reduce_o_acc_dtype": reduce_o_acc_dtype,
         "transposed": transposed,
+        "defer_sum": defer_sum,
+        "sum_shape": sum_shape,
         "score_rows": score_rows,
         "score_columns": score_columns,
         "output_rows": output_rows,
@@ -154,7 +162,7 @@ def make_nonpaged_tiled_mla_operators(
     }
 
     @T.macro
-    def prepare_scores(q, q_pe, kv, k_pe, scores, tile_start, range_end, masked):
+    def prepare_scores(q, q_pe, kv, k_pe, scores, tile_start, boundary, masked):
         if transposed:
             T.gemm(
                 kv, q, scores, transpose_B=True, policy=T.GemmWarpPolicy.FullCol, clear_accum=True, logical_shape=(block_n, block_h, dim)
@@ -166,9 +174,13 @@ def make_nonpaged_tiled_mla_operators(
             )
             T.gemm(q_pe, k_pe, scores, transpose_B=True, policy=T.GemmWarpPolicy.FullCol, logical_shape=(block_h, block_n, pe_dim))
         for row, column in T.Parallel(score_rows, score_columns):
-            if masked:
+            if defer_sum:
                 scores[row, column] = T.if_then_else(
-                    tile_start + (row if transposed else column) < range_end, scores[row, column] * T.float32(scale), -T.infinity("float32")
+                    tile_start + row >= boundary, scores[row, column] * T.float32(scale), -T.infinity("float32")
+                )
+            elif masked:
+                scores[row, column] = T.if_then_else(
+                    tile_start + (row if transposed else column) < boundary, scores[row, column] * T.float32(scale), -T.infinity("float32")
                 )
             else:
                 scores[row, column] *= T.float32(scale)
@@ -199,9 +211,13 @@ def make_nonpaged_tiled_mla_operators(
                 history_scale[head] = T.exp2(previous_max[head] - running_max[head])
             for token, head in T.Parallel(columns, state_rows):
                 scores[token, head] = T.exp2(scores[token, head] - running_max[head])
-            T.reduce_sum(scores, tile_sum, dim=0, batch=8)
-            for head in T.Parallel(state_rows):
-                running_sum[head] = running_sum[head] * history_scale[head] + tile_sum[head]
+            if defer_sum:
+                for token, head in T.Parallel(columns, state_rows):
+                    tile_sum[token, head] = tile_sum[token, head] * history_scale[head] + scores[token, head]
+            else:
+                T.reduce_sum(scores, tile_sum, dim=0, batch=8)
+                for head in T.Parallel(state_rows):
+                    running_sum[head] = running_sum[head] * history_scale[head] + tile_sum[head]
             for value, head in T.Parallel(value_columns, output_rows):
                 output[value, head] *= history_scale[head]
             T.copy(scores, probabilities)
@@ -233,7 +249,10 @@ def make_nonpaged_tiled_mla_operators(
                 gemm_policy,
             )
 
-    @T.dataflow_intermediate(specialization_constants=constants)
+    @T.dataflow_intermediate(
+        specialization_constants=constants,
+        **({"primfunc_slot_layout": {"o_left": "row_swizzle_128b", "o_right": "row_swizzle_128b"}} if defer_sum else {}),
+    )
     class NonPagedTiledMLAPartial:
         m: T.Tensor((block_h,), T.float32)
         l: T.Tensor((block_h,), T.float32)
@@ -274,7 +293,7 @@ def make_nonpaged_tiled_mla_operators(
         running_max = T.alloc_fragment((block_h,), "float32")
         previous_max = T.alloc_fragment((block_h,), "float32")
         history_scale = T.alloc_fragment((block_h,), "float32")
-        tile_sum = T.alloc_fragment((block_h,), "float32")
+        tile_sum = T.alloc_fragment(sum_shape, "float32")
         running_sum = T.alloc_fragment((block_h,), "float32")
         staged_history_scale = T.alloc_shared((block_h,), "float32")
         S_shared = T.alloc_shared((score_rows, score_columns), "float16")
@@ -291,7 +310,7 @@ def make_nonpaged_tiled_mla_operators(
         L_shared = T.alloc_shared((block_h,), "float32")
 
         head_start = head_block * block_h
-        if transposed:
+        if transposed and not defer_sum:
             T.async_copy(Q[batch, head_start : head_start + block_h, :], Q_shared)
             T.async_copy(QPe[batch, head_start : head_start + block_h, :], Q_pe_shared)
             T.ptx_wait_group(0)
@@ -305,17 +324,24 @@ def make_nonpaged_tiled_mla_operators(
         T.fill(acc_o, 0)
         if transposed:
             T.fill(running_max, -T.infinity("float32"))
-            T.fill(running_sum, 0)
+            if defer_sum:
+                T.fill(tile_sum, 0)
+            else:
+                T.fill(running_sum, 0)
         else:
             T.online_softmax_initialize(scores, running_max, running_sum, block_h)
 
         range_len = range_end - range_begin
-        full_tile_count = T.floordiv(range_len, block_n)
+        # For zero-based requests, right-align the pipeline to the valid KV
+        # end. Extra lanes read either valid earlier tokens or TMA zero-fill
+        # at negative coordinates. Mask them before the first softmax update.
+        full_tile_count = T.ceildiv(range_len, block_n) if defer_sum else T.floordiv(range_len, block_n)
+        pipeline_start = range_end - full_tile_count * block_n if defer_sum else range_begin
         for tile in T.Pipelined(
             full_tile_count,
             num_stages=requested_pipeline_stages,
         ):
-            kv_start = range_begin + tile * block_n
+            kv_start = pipeline_start + tile * block_n
             T.copy(
                 KV[batch, kv_start : kv_start + block_n, 0, :],
                 KV_shared,
@@ -333,7 +359,7 @@ def make_nonpaged_tiled_mla_operators(
                 K_pe_shared,
                 scores,
                 kv_start,
-                range_end,
+                range_begin if defer_sum else range_end,
                 False,
             )
             update_online_softmax(
@@ -356,7 +382,7 @@ def make_nonpaged_tiled_mla_operators(
             )
 
         tail_start = range_begin + full_tile_count * block_n
-        if tail_start < range_end:
+        if not defer_sum and tail_start < range_end:
             if transposed:
                 T.async_copy(
                     KV[batch, tail_start : tail_start + block_n, 0, :],
@@ -414,14 +440,33 @@ def make_nonpaged_tiled_mla_operators(
                 T.GemmWarpPolicy.FullCol,
             )
 
+        if defer_sum:
+            T.reduce_sum(tile_sum, running_sum, dim=0, batch=8)
         T.copy(running_max, M_shared)
         T.copy(running_sum, L_shared)
         T.sync_threads()
-        for row, column in T.Parallel(block_h, dim):
-            if column < pv_half_dim:
-                acc_o_left[row, column] = acc_o[column if transposed else row, row if transposed else column]
-            else:
-                acc_o_right[row, column - pv_half_dim] = acc_o[column if transposed else row, row if transposed else column]
+        if defer_sum:
+            # Keep the PV register order while transposing into the two row
+            # slices. A full fragment copy can use stmatrix.trans on Hopper.
+            left = T.alloc_fragment((block_h, pv_half_dim), "float16")
+            right = T.alloc_fragment((block_h, pv_half_dim), "float16")
+            output_layout = T.Fragment(
+                (block_h, pv_half_dim),
+                forward_thread_fn=lambda r, c: (c % 64 // 16) * 32 + c % 8 * 4 + r % 8 // 2,
+                forward_index_fn=lambda r, c: c // 64 * 16 + r // 8 * 4 + c % 16 // 8 * 2 + r % 2,
+            )
+            T.annotate_layout({left: output_layout, right: output_layout})
+            for column, row in T.Parallel(pv_half_dim, block_h):
+                left[row, column] = acc_o[column, row]
+                right[row, column] = acc_o[column + pv_half_dim, row]
+            T.copy(left, acc_o_left)
+            T.copy(right, acc_o_right)
+        else:
+            for row, column in T.Parallel(block_h, dim):
+                if column < pv_half_dim:
+                    acc_o_left[row, column] = acc_o[column if transposed else row, row if transposed else column]
+                else:
+                    acc_o_right[row, column - pv_half_dim] = acc_o[column if transposed else row, row if transposed else column]
         return NonPagedTiledMLAPartial(
             m=M_shared,
             l=L_shared,
@@ -663,10 +708,10 @@ def make_nonpaged_tiled_mla_operators(
     )
 
 
-def make_nonpaged_tiled_split_mla_program(config: NonPagedTiledMLAConfig | None = None):
+def make_nonpaged_tiled_split_mla_program(config: NonPagedTiledMLAConfig | None = None, *, reduce_scatter: bool = False):
     config = NonPagedTiledMLAConfig() if config is None else config
     require_supported_tiled_nonpaged_config(config)
-    operators = make_nonpaged_tiled_mla_operators(config)
+    operators = make_nonpaged_tiled_mla_operators(config, defer_sum=reduce_scatter)
     return (
         T.dataflow_program(task_domain=("batch", "head_block"), dynamic_ranges={"kv": "seq_lens"})
         .partial(
@@ -678,6 +723,7 @@ def make_nonpaged_tiled_split_mla_program(config: NonPagedTiledMLAConfig | None 
         .finalize(
             operators.finalize(Output="Output"),
             fused_reduce=tuple(finalizer(Output="Output") for finalizer in operators.reduce_finalizers),
+            **({"cluster_reduce": "online_softmax_base2"} if reduce_scatter else {}),
         )
     )
 
@@ -771,8 +817,42 @@ def nonpaged_tiled_split_mla(
     else:
         options["compile_flags"] = tuple(compile_flags)
 
+    scheduler = options.get("scheduler_config")
+    semantic = options.get("semantic_config")
+    reduce_scatter = (
+        (
+            (config.cluster_size in (8, 16) and config.task_count <= 32 and config.task_count * 3 <= config.sm_count)
+            or (config.cluster_size in (2, 8) and 32 < config.task_count <= 128)
+        )
+        and not any(normalized_range_offsets or ())
+        and config.heads == config.block_h == 32
+        and config.block_n == config.range_block_n == 64
+        and config.dim == 512
+        and config.pe_dim == 64
+        and config.threads == 128
+        and config.output_dtype == "float16"
+        and not config.finalize_staged_transfer
+        and not options["force_hbm_comms"]
+        and not options["partial_only"]
+        and isinstance(semantic, df.DataflowSemanticConfig)
+        and semantic.fast_math
+        and semantic.precision.accumulator_dtype == "float16"
+        and isinstance(scheduler, df.DataflowSchedulerConfig)
+        and scheduler.get("joint_schedule")
+        and scheduler.get("global_capacity_chunks")
+        and not scheduler.get("global_capacity_copacked_chunks")
+        and not scheduler.get("manual_cluster_segments")
+        and scheduler.get("cluster_reduce_scatter", True)
+    )
+    if reduce_scatter:
+        from tilelang.dataflow.softmax_reduce_scatter import partition_reduce_scatter
+
+        tiles = tuple(math.ceil(length / config.block_n) for length in normalized_seq_lens)
+        reduce_scatter = partition_reduce_scatter(tiles, config.sm_count, config.cluster_size) is not None
+    if reduce_scatter:
+        options["scheduler_config"] = scheduler.with_options(cluster_reduce_scatter=True, chunk_length_search=False)
     return df.make_kernel_spec(
-        make_nonpaged_tiled_split_mla_program(config),
+        make_nonpaged_tiled_split_mla_program(config, reduce_scatter=reduce_scatter),
         topology=(config.sm_count, config.cluster_size),
         range_lengths={"kv": list(normalized_seq_lens)},
         range_offsets=(None if normalized_range_offsets is None else {"kv": list(normalized_range_offsets)}),

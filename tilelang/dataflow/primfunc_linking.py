@@ -125,6 +125,7 @@ def link_primfunc_handlers_for_wrapper(
         helper_source += resolved_args.declaration(wrapper_spec)
     sources = []
     startup_cases = []
+    direct_startup = ""
     startup_symbols = dict(codegen_module.startup_symbols)
     for handler in wrapper_spec.handlers:
         lowered_handler = handlers_by_id[handler.handler_id]
@@ -212,10 +213,11 @@ def link_primfunc_handlers_for_wrapper(
                 sync = "\n  __syncthreads();" if completion_synchronized else ""
                 body = f"{leader_guard}{resolved_args.binding()}\n  {symbol}({', '.join(call_args)});{sync}"
                 if symbol in startup_symbols:
-                    startup_cases.append(
-                        f"    case {handler.handler_id}u: {{\n{resolved_args.binding()}\n"
-                        f"      {startup_symbols[symbol]}({', '.join(call_args)});\n      break;\n    }}"
-                    )
+                    call = f"{resolved_args.binding()}\n      {startup_symbols[symbol]}({', '.join(call_args)});"
+                    if resolved_args.cta_indexed:
+                        direct_startup = f"  {{\n    using namespace tl_dataflow_generated;\n{call}\n  }}"
+                    else:
+                        startup_cases.append(f"    case {handler.handler_id}u: {{\n{call}\n      break;\n    }}")
         sources.append(
             DataflowHandlerSource(
                 handler_id=handler.handler_id,
@@ -227,7 +229,8 @@ def link_primfunc_handlers_for_wrapper(
         codegen_module=codegen_module,
         helper_source=helper_source,
         handler_sources=tuple(sources),
-        startup_source=(
+        startup_source=direct_startup
+        or (
             "  if (tl::dataflow_queue_length(queue, queue_rank) != 0u) {\n"
             "    using namespace tl_dataflow_generated;\n"
             "    const tl::DataflowInstruction inst = tl::dataflow_queue_load(queue, queue_rank, 0u);\n"

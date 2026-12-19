@@ -1241,7 +1241,7 @@ def make_config_from_args(
         dim=base_config.dim if args.dim is None else args.dim,
         pe_dim=base_config.pe_dim if args.pe_dim is None else args.pe_dim,
     )
-    return replace(
+    config = replace(
         config,
         sm_count=config.sm_count if args.sm_count is None else args.sm_count,
         cluster_size=(config.cluster_size if args.cluster_size is None else args.cluster_size),
@@ -1250,6 +1250,32 @@ def make_config_from_args(
         block_h=config.block_h if args.block_h is None else args.block_h,
         threads=config.threads if args.threads is None else args.threads,
     )
+    # H100 SXM can run 66 pairs, 15 eight-CTA clusters or 7 sixteen-CTA
+    # clusters. On long streams the extra resident pairs pay for the
+    # additional cross-cluster reductions. Prefer local exchange otherwise.
+    if (
+        args.preset == PUBLISHED_H100_PRESET
+        and args.sm_count is None
+        and args.cluster_size is None
+        and config.heads == config.block_h == 32
+        and config.dim == 512
+        and config.pe_dim == 64
+        and config.block_n == config.range_block_n == 64
+        and config.threads == 128
+        and config.sm_count < 8 * config.task_count
+        and config.task_count <= 128
+    ):
+        from tilelang.dataflow.softmax_reduce_scatter import partition_reduce_scatter
+
+        tiles = tuple((n + config.block_n - 1) // config.block_n for n in seq_lens)
+        topologies = [(120, 8)]
+        if config.task_count > 32 and sum(tiles) >= 120 * 64:
+            topologies.insert(0, (132, 2))
+        for ctas, width in topologies:
+            if partition_reduce_scatter(tiles, ctas, width) is not None:
+                config = replace(config, sm_count=ctas, cluster_size=width)
+                break
+    return config
 
 
 def default_dataflow_mla_compile_flags(

@@ -109,6 +109,7 @@ _BOOL_OPTIONS = frozenset(
         "global_capacity_copacked_chunks",
         "global_capacity_minimax_chunks",
         "global_capacity_replay_refine",
+        "cluster_reduce_scatter",
         "joint_schedule",
         "joint_cluster_async_receive_pipeline",
         "joint_cluster_prefetch_lookahead",

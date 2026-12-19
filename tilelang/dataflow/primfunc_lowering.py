@@ -2083,6 +2083,7 @@ def iter_source(
     fields = resolve_output_fields(call)
     field_names = tuple(field.name for field in fields)
     output_names = field_buffer_names("Out", field_names)
+    slot_layouts = primfunc_slot_layouts(call.output_type, fields)
     args = [
         field_buffer_arg_source(
             slot_names[field.name],
@@ -2110,7 +2111,9 @@ def iter_source(
             output_names[field.name],
             field,
             preserve_shape=bool(body_ir.tilelang_body),
-            scope=None if body_ir.tilelang_body else "shared",
+            # A direct slot can use matrix stores only when the physical
+            # plan guarantees shared storage on every invocation.
+            scope=map_input_scope if slot_layouts.get(field.name) == "row_swizzle_128b" else (None if body_ir.tilelang_body else "shared"),
         )
         for field in fields
     )
@@ -3769,6 +3772,10 @@ def raw_finalize_source(
         args.append("range_end: T.uint32")
     args.append("task_id: T.uint32")
     lines = function_header(global_symbol, args, thread_count=thread_count)
+    for input_name, intermediate in zip(input_names, call.operator.input_types):
+        if has_explicit_primfunc_slot_layout(intermediate):
+            names = {f.name: inter_names_by_input[input_name][f.name] for f in used_fields_by_input[input_name]}
+            lines.extend(slot_layout_annotation_lines(fields, names, intermediate=intermediate))
     lines.extend(
         raw_finalize_body_source_lines(
             body_ir.tilelang_body,
@@ -3914,7 +3921,7 @@ def primfunc_slot_layouts(
         layouts = {field_name: str(raw_layouts.get(field_name, "linear")) for field_name in field_names}
     else:
         raise DataflowPrimFuncLoweringError(f"primfunc_slot_layout must be a string or field-name mapping, got {raw_layouts!r}")
-    supported = {"linear", "wgmma_k_major", "wgmma_non_k_major"}
+    supported = {"linear", "wgmma_k_major", "wgmma_non_k_major", "row_swizzle_128b"}
     for field_name, layout in layouts.items():
         if layout not in supported:
             raise DataflowPrimFuncLoweringError(f"unsupported primfunc_slot_layout for field {field_name!r}: {layout!r}")
@@ -3930,10 +3937,19 @@ def slot_layout_annotation_lines(
     lines: list[str] = []
     layouts = primfunc_slot_layouts(intermediate, fields)
     for field in fields:
-        if field.shape is None:
+        if field.shape is None or field.name not in buffer_names:
             continue
         buffer_name = buffer_names[field.name]
         layout = layouts[field.name]
+        if layout == "row_swizzle_128b":
+            if len(field.shape) != 2 or field.shape[1] % 64 or field.dtype not in ("float16", "bfloat16"):
+                raise DataflowPrimFuncLoweringError("row_swizzle_128b needs 16-bit matrix rows with a multiple of 64 columns")
+            # Keep each row contiguous so that a peer can copy a slice of
+            # rows with one bulk transaction, including uneven partitions.
+            lines.append(
+                f"        T.annotate_layout({{{buffer_name}: T.Layout({shape_source(field.shape)}, lambda r, c: (r, c ^ ((r % 8) * 8)))}})"
+            )
+            continue
         if layout == "wgmma_k_major":
             lines.append(f"        T.annotate_layout({{{buffer_name}: T.make_wgmma_swizzled_layout({buffer_name}, k_major=True)}})")
             continue

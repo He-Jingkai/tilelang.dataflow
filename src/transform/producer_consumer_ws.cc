@@ -1528,6 +1528,40 @@ static bool IsImplicitlySynchronousWgmma(const Stmt &stmt, int consumer_threads,
          gemm->getGemmInstructionKind(consumer_threads, target) == "wgmma";
 }
 
+// A first-iteration branch between two issues to the same accumulator
+// prevents ptxas from keeping their WGMMA group asynchronous. Prelude
+// copies have all been issued before the loop, so the later operand can
+// safely be awaited at the start of this consecutive chain.
+static int PreludeWaitPosition(const Array<Stmt> &stmts, int pos,
+                               int consumer_threads, const Target &target) {
+  auto accumulator = [&](int index) -> Optional<Var> {
+    auto call = GetEvaluateCallInSimpleWrapper(stmts[index]);
+    if (!call.defined()) {
+      return std::nullopt;
+    }
+    auto op = ParseOperator(call.value());
+    if (!op.defined()) {
+      return std::nullopt;
+    }
+    if (const auto *gemm = op.as<GemmNode>();
+        gemm && (gemm->isWgmma_ ||
+                 gemm->getGemmInstructionKind(consumer_threads, target) ==
+                     "wgmma")) {
+      return gemm->c_->data;
+    }
+    return std::nullopt;
+  };
+  auto output = accumulator(pos);
+  while (output.defined() && pos > 0) {
+    auto prev = accumulator(pos - 1);
+    if (!prev.defined() || !prev.value().same_as(output.value())) {
+      break;
+    }
+    --pos;
+  }
+  return pos;
+}
+
 struct ExternalizedWgmmaDrain {
   Stmt issue;
   Array<Stmt> drain;
@@ -2875,6 +2909,11 @@ private:
       int wait_pos = prelude_tma_plans[i].wait_pos;
       ICHECK_GE(wait_pos, 0);
       ICHECK_LT(wait_pos, static_cast<int>(consumer_compute_stmts.size()));
+      if (consumer_warpgroup_count > 0 && wait_pos > 0) {
+        wait_pos = PreludeWaitPosition(
+            consumer_compute_stmts, wait_pos,
+            static_cast<int>(*as_const_int(consumer_extent)), target_);
+      }
       prelude_waits_before_consumer[wait_pos].push_back(IfThenElse(
           prelude_wait_guard, MakeParityWait(barrier_buf, barrier_id,
                                              IntImm(DataType::Int(32), 0))));

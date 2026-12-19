@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import re
 import struct
+from textwrap import indent
 from typing import Any
 
 from .abi_schema import (
@@ -14,6 +15,7 @@ from .abi_schema import (
 from .cuda_contract import DATAFLOW_CUDA_DYNAMIC_SHARED_ALIGNMENT_BYTES
 from .handler_codegen import DataflowHandlerCodegenModule
 from .handler_identity import DataflowHandlerIdentity, DataflowHandlerVariantKey
+from .softmax_reduce_scatter import SoftmaxReduceScatter
 from .tma_descriptors import DataflowTMADescriptorSpec
 
 from .handler import PRIMFUNC_HANDLER_LOWERING
@@ -253,6 +255,7 @@ class DataflowWrapperSpec:
     constant_plan_max_bytes: int = 0
     parallel_barrier_init: bool = True
     startup_source: str = ""
+    softmax_reduce_scatter: SoftmaxReduceScatter | None = None
 
     @property
     def tma_descriptor_names(self) -> tuple[str, ...]:
@@ -280,6 +283,7 @@ class DataflowWrapperSpec:
             "cluster_inbox_bytes": self.cluster_inbox_bytes,
             "barrier_count": self.barrier_count,
             "parallel_barrier_init": self.parallel_barrier_init,
+            **({"softmax_reduce_scatter": self.softmax_reduce_scatter.to_dict()} if self.softmax_reduce_scatter else {}),
             "constant_plan_max_bytes": self.constant_plan_max_bytes,
             "startup_source_bytes": len(self.startup_source.encode("utf-8")),
             "cluster_ack_count": self.cluster_ack_count,
@@ -521,6 +525,9 @@ def generate_wrapper_source(
     if not isinstance(spec, DataflowWrapperSpec):
         raise TypeError(f"generate_wrapper_source expects DataflowWrapperSpec, got {spec!r}")
     constant_plan_declarations, constant_plan_bindings = format_constant_plan_tables(spec)
+    scatter = spec.softmax_reduce_scatter
+    if scatter is not None:
+        constant_plan_declarations += "\n" + scatter.declaration()
     if instrumentation is not None and not isinstance(instrumentation, DataflowWrapperInstrumentation):
         raise TypeError(f"generate_wrapper_source instrumentation must be DataflowWrapperInstrumentation, got {instrumentation!r}")
     if instrumentation is not None:
@@ -1449,7 +1456,70 @@ extern "C" __global__ void {launch_bounds}{spec.kernel_name}(
   tl::DataflowQueue queue{{instructions, queue_offsets, queue_lengths}};
   uint32_t queue_rank = {queue_rank_expr};
 {instrumentation_before_barrier_init}
-{spec.startup_source}
+{spec.startup_source}"""
+    if scatter is not None:
+        # Only the final ITER can require a row exchange. The preceding
+        # local requests store their results before reusing ITER scratch.
+        handler = spec.handlers[scatter.iter_handler]
+        scatter_init = "// The first remote access is guarded by the rendezvous after ITER."
+        scatter_params = f"{spec.cluster_size}, {str(scatter.row_swizzle).lower()}"
+        scatter_args = ""
+        if scatter.async_exchange:
+            # The exchange owns the otherwise unused queue barriers.
+            scatter_init = "tl::softmax_scatter_init(dataflow_shards[queue_rank], barriers[0]);"
+            scatter_params += ", true"
+            scatter_args = ", barriers"
+        source += f"""
+  {scatter_init}
+{instrumentation_after_barrier_init}
+{instrumentation_after_cluster_sync}"""
+        dispatch = f"""  const auto inst = tl::dataflow_queue_load(queue, queue_rank, pc);
+  const auto &handler_args = tl::dataflow_handler_args(arg_base, inst.arg_offset);
+{instrumentation_before_recv}
+{instrumentation_after_recv}
+  tl_dataflow_generated::{handler.symbol_name}(
+      inst, handler_args, arg_base, slots, tensor_args, input_slots, task_coords,
+      shared_base, global_base{tma_dispatch_args});
+{instrumentation_after_handler}"""
+        output_ptr = f"""  auto *output = reinterpret_cast<half *>(static_cast<uintptr_t>(
+      tensor_args[{scatter.output_index}].data_ptr));"""
+        exchange = f"""  tl::softmax_reduce_scatter<{scatter_params}>(
+      dataflow_shards, queue_rank, static_cast<uint8_t *>(scratch_base),
+      dataflow_shared + {scatter.inbox_offset}u, global_base, flags,
+      output + dataflow_shards[queue_rank].task * 32u * 512u{scatter_args});"""
+        if not scatter.iter_pcs:
+            source += f"""
+  constexpr uint32_t length = 1u, pc = 0u;
+{instrumentation_before_loop}
+{dispatch}
+{output_ptr}
+{exchange}
+{instrumentation_after_send}"""
+        else:
+            # Keep the exchange outside the hot loop. Per-instruction probes
+            # need it in the scope of the final ITER's timestamps and PC.
+            last = exchange + "\n" + instrumentation_after_send if instrumentation_after_send else ""
+            source += f"""
+  const uint32_t first = dataflow_iter_pcs[queue_rank];
+  const uint32_t length = dataflow_iter_pcs[queue_rank + 1] - first;
+{instrumentation_before_loop}
+{output_ptr}
+  #pragma unroll 1
+  for (uint32_t item = 0; item < length; ++item) {{
+    const uint32_t pc = dataflow_iter_pcs[first + item];
+{indent(dispatch, "  ")}
+    if (item + 1 == length) {{
+{indent(last, "    ")}
+      break;
+    }}
+    tl::softmax_store_local<{str(scatter.row_swizzle).lower()}>(
+        static_cast<uint8_t *>(scratch_base), output + inst.task_id * 32u * 512u);
+    __syncthreads();
+{indent(instrumentation_after_send, "  ")}
+  }}
+{"" if last else exchange}"""
+    else:
+        source += f"""
   tl_dataflow_generated::dataflow_init_queue_recv_barriers(
       queue_rank, barrier_init_offsets, barrier_init_lengths, barrier_init_indices, barriers);
   if (tl_dataflow_generated::kDataflowClusterAckCount != 0u) {{
@@ -1519,7 +1589,8 @@ extern "C" __global__ void {launch_bounds}{spec.kernel_name}(
     }}
 {instrumentation_after_send}
   }}
-{cluster_source_epilogue}
+{cluster_source_epilogue}"""
+    source += f"""
 {instrumentation_kernel_epilogue}
 }}
 """

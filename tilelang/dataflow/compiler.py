@@ -1942,6 +1942,35 @@ def compile_snapshot(
                 plan,
                 packed_plan,
             )
+            if (
+                program.finalize_stage is not None
+                and program.finalize_stage.attrs.get("cluster_reduce") == "online_softmax_base2"
+                and config.semantic_config.fast_math
+                and config.semantic_config.precision.accumulator_dtype == "float16"
+                and plan.joint_execution_plan is not None
+                and not options.get("partial_only")
+            ):
+                from .primfunc_lowering import primfunc_slot_layouts, resolve_input_fields
+                from .softmax_reduce_scatter import plan_softmax_reduce_scatter
+
+                stage = program.finalize_stage
+                layouts = primfunc_slot_layouts(stage.input_type, resolve_input_fields(stage.finalize_call))
+                scatter = plan_softmax_reduce_scatter(wrapper_spec, packed_plan, handler_abi, launch_package, layouts)
+                if scatter is not None:
+                    # The row exchange replaces the tree's communications.
+                    # Publishers expose a release flag per row, not per edge.
+                    flags = 32 * scatter.mailbox_count
+                    if flags > launch_package.flag_count:
+                        launch_package = replace(launch_package, flag_count=flags, flags_bytes=bytes(4 * flags))
+                    tables = wrapper_spec.constant_plan_tables
+                    if scatter.iter_pcs:
+                        tables = tuple(t for t in tables if t[0] in ("instructions", "queue_offsets"))
+                    if (
+                        scatter.constant_bytes + sum((max(4, len(data)) + 15) // 16 * 16 for _, _, data in tables)
+                        > wrapper_spec.constant_plan_max_bytes
+                    ):
+                        tables = ()
+                    wrapper_spec = replace(wrapper_spec, softmax_reduce_scatter=scatter, constant_plan_tables=tables)
             phase_started = progress.start("link PrimFunc handlers")
             linked_handlers = link_primfunc_handlers_for_wrapper(
                 primfunc_lowering,

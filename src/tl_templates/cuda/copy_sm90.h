@@ -115,8 +115,9 @@ TL_DEVICE void cluster_pull(void *dst, const void *src, int src_cta,
 #endif
 }
 
-// Generic SM-to-SM async bulk copy via cp.async.bulk.shared::cluster
-template <typename BarrierType = uint64_t>
+// A receiver with a statically known fan-in can announce the total byte
+// count before the exchange, instead of one remote arrival per copy.
+template <typename BarrierType = uint64_t, bool receiver_prearmed = false>
 TL_DEVICE void tma_store_cluster(void *dst, const void *src, int dst_cta,
                                  uint32_t size_bytes, BarrierType &bar) {
   uint32_t mbarrier_ptr = static_cast<uint32_t>(
@@ -134,14 +135,12 @@ TL_DEVICE void tma_store_cluster(void *dst, const void *src, int dst_cta,
                : "=r"(neighbor_addr_mbarrier)
                : "r"(mbarrier_ptr), "r"(dst_cta));
 
-  // Arrive at the remote barrier and announce the expected TX byte count.
-  // This satisfies one arrival (matching the mbarrier_init count) and tells
-  // the barrier how many bytes the subsequent cp.async.bulk will transfer.
-  asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;\n"
-               :
-               : "r"(neighbor_addr_mbarrier), "r"(size_bytes)
-               : "memory");
-
+  if constexpr (!receiver_prearmed) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;\n"
+                 :
+                 : "r"(neighbor_addr_mbarrier), "r"(size_bytes)
+                 : "memory");
+  }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   asm volatile("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_"
                "tx::bytes [%0], [%1], %2, [%3];\n"

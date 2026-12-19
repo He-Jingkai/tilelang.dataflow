@@ -4398,6 +4398,32 @@ def load_balanced_streaming_chunks(
     )
     cluster_tasks = load_balanced_cluster_tasks(topology, task_range_lengths) if resolved_cluster_tasks is None else resolved_cluster_tasks
     if config_flag("global_capacity_chunks"):
+        if config_flag("cluster_reduce_scatter") and resolved_cluster_tasks is None:
+            from .softmax_reduce_scatter import partition_reduce_scatter
+
+            placement = partition_reduce_scatter(
+                tuple(math.ceil(length / block_size) for length in task_range_lengths), topology.sm_count, topology.cluster_size
+            )
+            if placement is not None:
+                # A scatter joins all producers in the cluster. Tree replay
+                # would undo the balanced tile counts to favor tree roots.
+                return tuple(
+                    tuple(
+                        StreamingChunk(
+                            task_id=task_id,
+                            sm_id=sm,
+                            task_range=TaskRange(
+                                axis=axis,
+                                begin=resolved_task_range_offsets[task_id] + begin * block_size,
+                                end=resolved_task_range_offsets[task_id] + min(end * block_size, task_range_lengths[task_id]),
+                            ),
+                            part_index=index,
+                            part_count=len(parts),
+                        )
+                        for index, (sm, begin, end) in enumerate(parts)
+                    )
+                    for task_id, parts in enumerate(placement)
+                )
         return postprocess_chunks(
             global_capacity_streaming_chunks(
                 topology,
